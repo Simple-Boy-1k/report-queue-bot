@@ -73,6 +73,10 @@ def main_menu_kb(is_owner: bool = False) -> types.InlineKeyboardMarkup:
         btn("Templates", "primary", callback_data="menu:templates"),
     )
     kb.row(
+        btn("Search", "primary", callback_data="menu:search"),
+        btn("Export Brief", "success", callback_data="menu:export"),
+    )
+    kb.row(
         btn("Stats", "primary", callback_data="menu:stats"),
         btn("Official Steps", "primary", callback_data="menu:tips"),
     )
@@ -127,7 +131,10 @@ def reports_list_kb(reports: list, active: str = "all", is_owner: bool = False) 
         btn(fl("Verified", "verified"), "success", callback_data="rep:list:verified"),
         btn(fl("Rejected", "rejected"), "danger", callback_data="rep:list:rejected"),
     )
-    kb.row(btn(fl("My Assigned", "assigned"), "primary", callback_data="rep:list:assigned"))
+    kb.row(
+        btn(fl("My Assigned", "assigned"), "primary", callback_data="rep:list:assigned"),
+        btn("Search", "primary", callback_data="menu:search"),
+    )
     items = []
     for r in reports:
         st_color = "success" if r["status"] == "verified" else ("danger" if r["status"] == "rejected" else "primary")
@@ -138,6 +145,37 @@ def reports_list_kb(reports: list, active: str = "all", is_owner: bool = False) 
     if is_owner:
         clear_row.append(btn("Clear All", "danger", callback_data="rep:clearask:all"))
     kb.row(*clear_row)
+    kb.row(btn("Back to Home", "primary", callback_data="menu:home"))
+    return kb
+
+def search_results_kb(reports: list) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    items = []
+    for r in reports:
+        st_color = "success" if r["status"] == "verified" else ("danger" if r["status"] == "rejected" else "primary")
+        items.append(btn(f"#RPT-{r['report_id']} | {r['category']}", st_color, callback_data=f"rep:view:{r['report_id']}"))
+    if items:
+        kb.add(*items)
+    kb.row(
+        btn("Search Again", "primary", callback_data="menu:search"),
+        btn("Back to Home", "primary", callback_data="menu:home"),
+    )
+    return kb
+
+def export_menu_kb() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    kb.row(
+        btn("Copy Summary (All)", "primary", callback_data="exp:copy:all"),
+        btn("Copy Verified", "success", callback_data="exp:copy:verified"),
+    )
+    kb.row(
+        btn("CSV File (All)", "primary", callback_data="exp:csv:all"),
+        btn("CSV (Verified)", "success", callback_data="exp:csv:verified"),
+    )
+    kb.row(
+        btn("TXT Brief (All)", "primary", callback_data="exp:txt:all"),
+        btn("TXT (Verified)", "success", callback_data="exp:txt:verified"),
+    )
     kb.row(btn("Back to Home", "primary", callback_data="menu:home"))
     return kb
 
@@ -206,7 +244,7 @@ def stats_kb() -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup()
     kb.row(
         btn("Refresh Stats", "primary", callback_data="menu:stats"),
-        btn("Saved Reports", "success", callback_data="menu:saved"),
+        btn("Export Brief", "success", callback_data="menu:export"),
     )
     kb.row(btn("Back to Home", "primary", callback_data="menu:home"))
     return kb

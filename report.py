@@ -3,6 +3,7 @@ import threading
 import telebot
 from telebot.apihelper import ApiTelegramException
 import config
+import exporter
 import ui
 from db import Database
 
@@ -62,9 +63,8 @@ def home_text(first_name: str, uid: int) -> str:
         "<b>ʀᴇᴘᴏʀᴛ ɪɴᴛᴀᴋᴇ & ᴠᴀᴜʟᴛ ʙᴏᴛ</b>\n<blockquote>"
         f"Welcome <b>{ui.esc(first_name)}</b>!\n"
         f"<b>Role:</b> {role} | <b>Storage:</b> {mode}\n\n"
-        "• Green = Save / Verify / Duty ON\n"
-        "• Blue = View / Assigned / Reassign\n"
-        "• Red = Delete / Reject / Duty OFF / Admins</blockquote>"
+        "• <b>Search:</b> <code>/search keyword</code>\n"
+        "• <b>Export:</b> <code>/export</code> (Copy / CSV / TXT Brief)</blockquote>"
     )
 
 def stats_text() -> str:
@@ -77,6 +77,16 @@ def stats_text() -> str:
         f"<b>Saved Templates:</b> {s['templates']}\n"
         f"<b>Admins (ON/Total):</b> {s['active_admins']}/{s['admins']}\n"
         f"<b>Storage:</b> {mode}</blockquote>"
+    )
+
+def export_panel_text() -> str:
+    s = db.get_stats()
+    return (
+        "<b>ᴇxᴘᴏʀᴛ & ᴄᴏᴍᴘʟᴀɪɴᴛ ʙʀɪᴇꜰ</b>\n<blockquote>"
+        f"<b>All Tickets:</b> {s['total']} | <b>Verified:</b> {s['verified']}\n\n"
+        "• <b>Copy Summary:</b> Ek click mein copy-ready text.\n"
+        "• <b>CSV File:</b> Excel / Sheets backup ke liye.\n"
+        "• <b>TXT Brief:</b> <code>cybercrime.gov.in</code> ya official complaint mein attach karne ke liye.</blockquote>"
     )
 
 def admins_panel_text() -> str:
@@ -128,12 +138,50 @@ def show_reports_list(call, flt: str = "all") -> None:
     else:
         items = db.list_reports(status=None if flt == "all" else flt, limit=12)
     title = f"<b>ꜱᴀᴠᴇᴅ ʀᴇᴘᴏʀᴛꜱ ({flt.upper()})</b>\n<blockquote>"
-    body = "Is filter mein koi report nahi hai.</blockquote>" if not items else f"Total shown: {len(items)}. Details, Verify, Reject, Reassign ya Delete ke liye tap karo.</blockquote>"
+    body = "Is filter mein koi report nahi hai.</blockquote>" if not items else f"Total shown: {len(items)}. Details, Verify, Reject, Reassign ya Delete ke liye tap kijiye.</blockquote>"
     safe_edit(call, title + body, ui.reports_list_kb(items, flt, is_owner(call.from_user.id)))
+
+def render_search_results(chat_id: int, query: str) -> None:
+    rows = db.search_reports(query, limit=12)
+    if not rows:
+        bot.send_message(
+            chat_id,
+            f"<b>ꜱᴇᴀʀᴄʜ:</b> <code>{ui.esc(query[:60])}</code>\n<blockquote>Koi matching report nahi mili.</blockquote>",
+            reply_markup=ui.search_results_kb([]),
+        )
+        return
+    bot.send_message(
+        chat_id,
+        f"<b>ꜱᴇᴀʀᴄʜ:</b> <code>{ui.esc(query[:60])}</code>\n<blockquote>{len(rows)} ticket(s) mile. Details open karne ke liye tap kijiye.</blockquote>",
+        reply_markup=ui.search_results_kb(rows),
+    )
+
+def send_export(chat_id: int, kind: str, flt: str) -> bool:
+    rows = db.export_all_reports(None if flt == "all" else flt)
+    if not rows:
+        return False
+    if kind == "copy":
+        summary = exporter.build_copy_summary_html(rows, flt)
+        bot.send_message(chat_id, summary, reply_markup=ui.export_menu_kb(), disable_web_page_preview=True)
+    elif kind == "csv":
+        bio = exporter.build_csv_bytes(rows, flt)
+        bot.send_document(
+            chat_id, bio,
+            caption=f"<b>CSV Export ({flt.upper()})</b>\nTotal Tickets: {len(rows)}",
+            reply_markup=ui.export_menu_kb(),
+        )
+    else:
+        bio = exporter.build_complaint_txt_bytes(rows, flt)
+        bot.send_document(
+            chat_id, bio,
+            caption=f"<b>Complaint Brief ({flt.upper()})</b>\nTotal Tickets: {len(rows)}\n<i>Official complaint (cybercrime.gov.in) mein attach karne ke liye ready.</i>",
+            reply_markup=ui.export_menu_kb(),
+        )
+    return True
 
 def show_templates_list(call) -> None:
     items = db.list_templates(limit=16)
-    body = "Apne saved report reasons select karo ya naya template add karo." if items else "Abhi koi template save nahi hai."
+    body = "Apne saved report reasons select kijiye ya naya template add kijiye." if items else "Abhi koi template save nahi hai."
     safe_edit(call, f"<b>ʀᴇᴘᴏʀᴛ ᴛᴇᴍᴘʟᴀᴛᴇꜱ</b>\n<blockquote>{body}</blockquote>", ui.templates_list_kb(items))
 
 def show_admins_panel(call) -> None:
@@ -168,7 +216,7 @@ def cmd_cancel(message):
 @bot.message_handler(commands=["report", "save"])
 def cmd_save_report(message):
     set_state(message.from_user.id, {"step": "category"})
-    bot.send_message(message.chat.id, "<b>Step 1/4:</b> Report category select karo:", reply_markup=ui.category_kb("cat"))
+    bot.send_message(message.chat.id, "<b>Step 1/4:</b> Report category select kijiye:", reply_markup=ui.category_kb("cat"))
 
 @bot.message_handler(commands=["saved"])
 def cmd_saved(message):
@@ -182,10 +230,35 @@ def cmd_assigned(message):
     msg = f"<b>ᴍʏ ᴀꜱꜱɪɢɴᴇᴅ ᴛɪᴄᴋᴇᴛꜱ</b>\n<blockquote>Total shown: {len(items)}</blockquote>"
     bot.send_message(message.chat.id, msg, reply_markup=ui.reports_list_kb(items, "assigned", is_owner(message.from_user.id)))
 
+@bot.message_handler(commands=["search"])
+def cmd_search(message):
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        set_state(message.from_user.id, {"step": "search_query"})
+        bot.send_message(
+            message.chat.id,
+            "<b>Search Tickets:</b>\nKeyword, <code>@username</code>, <code>t.me/...</code> link ya Ticket ID (e.g. <code>1</code>) bhejiye:",
+            reply_markup=ui.cancel_kb(),
+        )
+        return
+    render_search_results(message.chat.id, parts[1].strip())
+
+@bot.message_handler(commands=["export"])
+def cmd_export(message):
+    parts = (message.text or "").split()
+    if len(parts) >= 2 and parts[1].lower() in ("csv", "txt", "copy"):
+        kind = parts[1].lower()
+        flt = parts[2].lower() if len(parts) >= 3 and parts[2].lower() in ("all", "verified", "pending") else "all"
+        ok = send_export(message.chat.id, kind, flt)
+        if not ok:
+            bot.send_message(message.chat.id, "Is filter mein export ke liye koi report nahi hai.", reply_markup=ui.export_menu_kb())
+        return
+    bot.send_message(message.chat.id, export_panel_text(), reply_markup=ui.export_menu_kb())
+
 @bot.message_handler(commands=["templates"])
 def cmd_templates(message):
     items = db.list_templates(limit=16)
-    body = "Saved template chuno ya naya add karo." if items else "Abhi koi template save nahi hai."
+    body = "Saved template chuno ya naya add kijiye." if items else "Abhi koi template save nahi hai."
     bot.send_message(message.chat.id, f"<b>ʀᴇᴘᴏʀᴛ ᴛᴇᴍᴘʟᴀᴛᴇꜱ</b>\n<blockquote>{body}</blockquote>", reply_markup=ui.templates_list_kb(items))
 
 @bot.message_handler(commands=["stats"])
@@ -199,7 +272,7 @@ def cmd_status(message):
         bot.send_message(message.chat.id, "Use: <code>/status 1</code>")
         return
     raw = parts[1].upper().replace("#RPT-", "").replace("RPT-", "").strip()
-    report = db.get_report(int(raw)) if raw.isdigit() else None
+    report = db.get_report(int(raw)) if raw.isdigit() and len(raw) <= 9 else None
     if not report:
         bot.send_message(message.chat.id, f"Ticket #RPT-{ui.esc(raw)} nahi mila.")
         return
@@ -232,7 +305,7 @@ def cmd_addadmin(message):
     uname, fname = fetch_user_meta(target)
     db.add_admin(target, message.from_user.id, uname, fname)
     try:
-        bot.send_message(target, "Tumhe is Report Bot mein <b>Admin</b> permission mili hai. /start bhejo.")
+        bot.send_message(target, "Aapko is Report Bot mein <b>Admin</b> permission mili hai. /start bhejiye.")
     except Exception:
         pass
     bot.send_message(message.chat.id, f"Admin added (Duty ON): <code>{target}</code>\n\n{admins_panel_text()}", reply_markup=ui.admins_kb(db.list_admins()))
@@ -289,13 +362,19 @@ def handle_callback(call):
             safe_edit(call, home_text(call.from_user.first_name or "Admin", uid), ui.main_menu_kb(is_owner(uid)))
         elif data == "menu:save":
             set_state(uid, {"step": "category"})
-            safe_edit(call, "<b>Step 1/4:</b> Report category select karo:", ui.category_kb("cat"))
+            safe_edit(call, "<b>Step 1/4:</b> Report category select kijiye:", ui.category_kb("cat"))
         elif data == "menu:saved":
             pop_state(uid)
             show_reports_list(call, "all")
         elif data == "menu:assigned":
             pop_state(uid)
             show_reports_list(call, "assigned")
+        elif data == "menu:search":
+            set_state(uid, {"step": "search_query"})
+            safe_edit(call, "<b>Search Tickets:</b>\nKeyword, <code>@username</code>, <code>t.me/...</code> link ya Ticket ID bhejiye:", ui.cancel_kb())
+        elif data == "menu:export":
+            pop_state(uid)
+            safe_edit(call, export_panel_text(), ui.export_menu_kb())
         elif data == "menu:templates":
             pop_state(uid)
             show_templates_list(call)
@@ -305,11 +384,18 @@ def handle_callback(call):
         elif data == "menu:tips":
             tips = (
                 "<b>ᴏꜰꜰɪᴄɪᴀʟ ʀᴇᴘᴏʀᴛɪɴɢ ꜱᴛᴇᴘꜱ</b>\n<blockquote>"
-                "1. Telegram app mein offending message par tap karke <b>Report</b> chuno.\n"
-                "2. Evidence links aur screenshots yahan save karke organized rakho.\n"
-                "3. Serious crime ke liye <b>cybercrime.gov.in</b> par complaint karo ya <b>112</b> call karo.</blockquote>"
+                "1. Telegram app mein message par tap karke <b>Report</b> chuniye.\n"
+                "2. Evidence links aur screenshots yahan save karke sorted rakhiye.\n"
+                "3. Export Brief se TXT/CSV banakar <b>cybercrime.gov.in</b> par attach kijiye ya <b>112</b> call kijiye.</blockquote>"
             )
             safe_edit(call, tips, ui.main_menu_kb(is_owner(uid)))
+        elif data.startswith("exp:"):
+            parts = data.split(":")
+            if len(parts) == 3 and parts[1] in ("copy", "csv", "txt") and parts[2] in ("all", "verified", "pending"):
+                ack("Export taiyaar ho raha hai...")
+                ok = send_export(call.message.chat.id, parts[1], parts[2])
+                if not ok:
+                    bot.send_message(call.message.chat.id, "Is filter mein export ke liye koi report nahi hai.", reply_markup=ui.export_menu_kb())
         elif data == "menu:admins" or data.startswith("adm:"):
             if not is_owner(uid):
                 ack("Sirf Bot Owner allow hai!", True)
@@ -319,7 +405,7 @@ def handle_callback(call):
                 show_admins_panel(call)
             elif data == "adm:add":
                 set_state(uid, {"step": "add_admin"})
-                safe_edit(call, "<b>Add Admin:</b> Naye admin ka numeric Telegram User ID bhejo (e.g. <code>1234567890</code>):", ui.cancel_kb())
+                safe_edit(call, "<b>Add Admin:</b> Naye admin ka numeric Telegram User ID bhejiye:", ui.cancel_kb())
             elif data.startswith("adm:toggle:"):
                 parts = data.split(":")
                 if len(parts) == 3 and parts[2].isdigit():
@@ -371,7 +457,7 @@ def handle_callback(call):
                     return
                 chosen = db.pick_next_admin(exclude_id=report.get("assigned_to"))
                 if not chosen:
-                    ack("Koi Duty ON admin nahi hai! Manage Admins se ON karo.", True)
+                    ack("Koi Duty ON admin nahi hai! Manage Admins se ON kijiye.", True)
                     return
                 lbl = ui.admin_label(chosen)
                 updated = db.assign_report(rid, chosen["user_id"], lbl)
@@ -405,12 +491,12 @@ def handle_callback(call):
                 safe_edit(call, f"<b>All clear: {n} reports delete ho gaye.</b>", ui.stats_kb())
         elif data == "tpl:add":
             set_state(uid, {"step": "tpl_category"})
-            safe_edit(call, "<b>New Template (1/3):</b> Category select karo:", ui.category_kb("tplcat"))
+            safe_edit(call, "<b>New Template (1/3):</b> Category select kijiye:", ui.category_kb("tplcat"))
         elif data.startswith("tplcat:"):
             cat = data.split(":", 1)[1]
             if cat in ui.CATEGORIES:
                 set_state(uid, {"step": "tpl_title", "category": cat})
-                safe_edit(call, f"<b>Category:</b> {ui.esc(ui.CATEGORIES[cat])}\n\n<b>New Template (2/3):</b> Short title bhejo (max 40 chars):", ui.cancel_kb())
+                safe_edit(call, f"<b>Category:</b> {ui.esc(ui.CATEGORIES[cat])}\n\n<b>New Template (2/3):</b> Short title bhejiye (max 40 chars):", ui.cancel_kb())
         elif data.startswith("tpl:view:"):
             parts = data.split(":")
             tpl = db.get_template(int(parts[2])) if len(parts) == 3 and parts[2].isdigit() else None
@@ -425,7 +511,7 @@ def handle_callback(call):
                 show_templates_list(call)
                 return
             set_state(uid, {"step": "group_link", "category": tpl["category"], "preset_reason": tpl["reason"]})
-            safe_edit(call, f"<b>Template Active:</b> {ui.esc(tpl['title'])}\n\n<b>Step 1/2:</b> Group/Channel link ya <code>@username</code> bhejo:", ui.cancel_kb())
+            safe_edit(call, f"<b>Template Active:</b> {ui.esc(tpl['title'])}\n\n<b>Step 1/2:</b> Group/Channel link ya <code>@username</code> bhejiye:", ui.cancel_kb())
         elif data.startswith("tpl:delask:"):
             parts = data.split(":")
             if len(parts) == 3 and parts[2].isdigit():
@@ -439,7 +525,7 @@ def handle_callback(call):
             cat = data.split(":", 1)[1]
             if cat in ui.CATEGORIES:
                 set_state(uid, {"step": "group_link", "category": cat})
-                safe_edit(call, f"<b>Category:</b> {ui.esc(ui.CATEGORIES[cat])}\n\n<b>Step 2/4:</b> Group/Channel link ya <code>@username</code> bhejo:", ui.cancel_kb())
+                safe_edit(call, f"<b>Category:</b> {ui.esc(ui.CATEGORIES[cat])}\n\n<b>Step 2/4:</b> Group/Channel link ya <code>@username</code> bhejiye:", ui.cancel_kb())
         elif data == "step:skip_msg":
             state = get_state(uid)
             if state and state.get("step") == "msg_link":
@@ -451,7 +537,7 @@ def handle_callback(call):
                         "<b>Confirm Report</b>\n<blockquote>"
                         f"<b>Category:</b> {ui.esc(ui.CATEGORIES.get(state['category'], state['category']))}\n"
                         f"<b>Group:</b> {ui.esc(state['group_link'])}\n"
-                        f"<b>Message:</b> N/A\n"
+                        "<b>Message:</b> N/A\n"
                         f"<b>Reason:</b> {ui.esc(state['reason'])}\n"
                         "<b>Assign:</b> Auto (next Duty ON admin)</blockquote>"
                     )
@@ -459,7 +545,7 @@ def handle_callback(call):
                 else:
                     state["step"] = "reason"
                     set_state(uid, state)
-                    safe_edit(call, "<b>Step 4/4:</b> Report reason/detail likho (max 400 chars):", ui.cancel_kb())
+                    safe_edit(call, "<b>Step 4/4:</b> Report reason/detail likhiye (max 400 chars):", ui.cancel_kb())
         elif data == "step:cancel":
             pop_state(uid)
             safe_edit(call, "Active draft cancel ho gaya.", ui.main_menu_kb(is_owner(uid)))
@@ -495,7 +581,7 @@ def handle_callback(call):
     finally:
         ack()
 
-def send_confirm_preview(chat_id: int, state: dict) -> None:
+def send_confirm_preview(chat_id: int, state: dict, dup_note: str = "") -> None:
     preview = (
         "<b>Confirm Report</b>\n<blockquote>"
         f"<b>Category:</b> {ui.esc(ui.CATEGORIES.get(state['category'], state['category']))}\n"
@@ -504,6 +590,8 @@ def send_confirm_preview(chat_id: int, state: dict) -> None:
         f"<b>Reason:</b> {ui.esc(state['reason'])}\n"
         "<b>Assign:</b> Auto (next Duty ON admin)</blockquote>"
     )
+    if dup_note:
+        preview += f"\n\n<i>{dup_note}</i>"
     bot.send_message(chat_id, preview, reply_markup=ui.confirm_kb(), disable_web_page_preview=True)
 
 @bot.message_handler(
@@ -521,9 +609,15 @@ def handle_steps(message):
         return
     step, text = state.get("step"), (message.text or "").strip()
 
-    if step == "add_admin" and is_owner(uid):
+    if step == "search_query":
+        if not text:
+            bot.send_message(message.chat.id, "Keyword, <code>@username</code>, link ya Ticket ID text mein bhejiye.", reply_markup=ui.cancel_kb())
+            return
+        pop_state(uid)
+        render_search_results(message.chat.id, text)
+    elif step == "add_admin" and is_owner(uid):
         if not text.isdigit():
-            bot.send_message(message.chat.id, "Valid numeric Telegram User ID bhejo.", reply_markup=ui.cancel_kb())
+            bot.send_message(message.chat.id, "Valid numeric Telegram User ID bhejiye.", reply_markup=ui.cancel_kb())
             return
         target = int(text)
         if target == config.OWNER_ID:
@@ -534,20 +628,20 @@ def handle_steps(message):
         db.add_admin(target, uid, uname, fname)
         pop_state(uid)
         try:
-            bot.send_message(target, "Tumhe is Report Bot mein <b>Admin</b> permission mili hai. /start bhejo.")
+            bot.send_message(target, "Aapko is Report Bot mein <b>Admin</b> permission mili hai. /start bhejiye.")
         except Exception:
             pass
         bot.send_message(message.chat.id, f"Admin added (Duty ON): <code>{target}</code>\n\n{admins_panel_text()}", reply_markup=ui.admins_kb(db.list_admins()))
     elif step == "tpl_title":
         if len(text) < 2:
-            bot.send_message(message.chat.id, "Kam se kam 2 characters ka title likho.", reply_markup=ui.cancel_kb())
+            bot.send_message(message.chat.id, "Kam se kam 2 characters ka title likhiye.", reply_markup=ui.cancel_kb())
             return
         state.update({"title": text[:40], "step": "tpl_reason"})
         set_state(uid, state)
-        bot.send_message(message.chat.id, "<b>New Template (3/3):</b> Ab saved reason/text likho (max 400 chars):", reply_markup=ui.cancel_kb())
+        bot.send_message(message.chat.id, "<b>New Template (3/3):</b> Ab saved reason/text likhiye (max 400 chars):", reply_markup=ui.cancel_kb())
     elif step == "tpl_reason":
         if len(text) < 5:
-            bot.send_message(message.chat.id, "Kam se kam 5 characters ka reason likho.", reply_markup=ui.cancel_kb())
+            bot.send_message(message.chat.id, "Kam se kam 5 characters ka reason likhiye.", reply_markup=ui.cancel_kb())
             return
         saved = db.save_template(state["title"], state["category"], text[:400], uid)
         pop_state(uid)
@@ -555,11 +649,15 @@ def handle_steps(message):
     elif step == "group_link":
         link = ui.normalize_tg_link(text)
         if not link:
-            bot.send_message(message.chat.id, "Valid Telegram link ya <code>@username</code> bhejo.", reply_markup=ui.cancel_kb())
+            bot.send_message(message.chat.id, "Valid Telegram link ya <code>@username</code> bhejiye.", reply_markup=ui.cancel_kb())
             return
         state.update({"group_link": link, "step": "msg_link"})
         set_state(uid, state)
-        bot.send_message(message.chat.id, "<b>Step 3/4:</b> Message link bhejo, screenshot photo bhejo, ya <b>Skip</b> dabao:", reply_markup=ui.msg_link_kb())
+        dup, _ = db.find_duplicate(link)
+        note = ""
+        if dup:
+            note = f"\n\n<i>Note: Is group ka ticket <code>#RPT-{dup['report_id']}</code> ({ui.esc(dup['status'])}) pehle se saved hai. Naya message ho to continue kijiye.</i>"
+        bot.send_message(message.chat.id, f"<b>Step 3/4:</b> Message link bhejiye, screenshot photo bhejiye, ya <b>Skip</b> dabaiye:{note}", reply_markup=ui.msg_link_kb())
     elif step == "msg_link":
         if message.photo:
             state["evidence_file_id"] = message.photo[-1].file_id
@@ -567,20 +665,25 @@ def handle_steps(message):
         else:
             msg_link = ui.normalize_tg_link(text)
             if not msg_link:
-                bot.send_message(message.chat.id, "Valid message link ya screenshot bhejo, ya <b>Skip</b> dabao.", reply_markup=ui.msg_link_kb())
+                bot.send_message(message.chat.id, "Valid message link ya screenshot bhejiye, ya <b>Skip</b> dabaiye.", reply_markup=ui.msg_link_kb())
                 return
             state.update({"msg_link": msg_link, "evidence_file_id": ""})
+        dup, mtype = db.find_duplicate(state["group_link"], state["msg_link"])
+        dup_note = ""
+        if dup and mtype == "message":
+            dup_note = f"Warning: Ye exact message link pehle se #RPT-{dup['report_id']} mein saved hai!"
         if state.get("preset_reason"):
             state.update({"reason": state["preset_reason"], "step": "confirm"})
             set_state(uid, state)
-            send_confirm_preview(message.chat.id, state)
+            send_confirm_preview(message.chat.id, state, dup_note)
         else:
             state["step"] = "reason"
             set_state(uid, state)
-            bot.send_message(message.chat.id, "<b>Step 4/4:</b> Short reason/detail likho (max 400 chars):", reply_markup=ui.cancel_kb())
+            extra = f"\n\n<i>{ui.esc(dup_note)}</i>" if dup_note else ""
+            bot.send_message(message.chat.id, f"<b>Step 4/4:</b> Short reason/detail likhiye (max 400 chars):{extra}", reply_markup=ui.cancel_kb())
     elif step == "reason":
         if len(text) < 5:
-            bot.send_message(message.chat.id, "Kam se kam 5 characters ka reason likho.", reply_markup=ui.cancel_kb())
+            bot.send_message(message.chat.id, "Kam se kam 5 characters ka reason likhiye.", reply_markup=ui.cancel_kb())
             return
         state.update({"reason": text[:400], "step": "confirm"})
         set_state(uid, state)

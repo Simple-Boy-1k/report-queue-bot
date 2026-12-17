@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 from pymongo import MongoClient, ReturnDocument
@@ -111,10 +112,9 @@ class Database:
             doc = self.admins.find_one({"user_id": uid}, {"_id": 0})
             if not doc:
                 return None
-            new_active = not bool(doc.get("active", True))
             return self.admins.find_one_and_update(
                 {"user_id": uid},
-                {"$set": {"active": new_active}},
+                {"$set": {"active": not bool(doc.get("active", True))}},
                 projection={"_id": 0},
                 return_document=ReturnDocument.AFTER,
             )
@@ -306,6 +306,83 @@ class Database:
                 and (assigned_to is None or r.get("assigned_to") == int(assigned_to))
             ]
             return items[:limit]
+
+    def export_all_reports(self, status: str = None) -> list:
+        valid = status if status in ("pending", "verified", "rejected") else None
+        if self.use_mongo:
+            q = {"status": valid} if valid else {}
+            return list(self.reports.find(q, {"_id": 0}).sort("report_id", 1))
+        with self._lock:
+            return [
+                dict(r) for r in self._data["reports"]
+                if not valid or r.get("status") == valid
+            ]
+
+    def find_duplicate(self, group_link: str, msg_link: str = "") -> tuple:
+        gl = (group_link or "").strip().lower().rstrip("/")
+        ml = (msg_link or "").strip().lower().rstrip("/")
+        skip_msgs = ("", "n/a", "screenshot attached")
+        if self.use_mongo:
+            if ml and ml not in skip_msgs:
+                exact = self.reports.find_one(
+                    {"msg_link": {"$regex": f"^{re.escape(ml)}$", "$options": "i"}},
+                    {"_id": 0}, sort=[("report_id", -1)],
+                )
+                if exact:
+                    return exact, "message"
+            if gl:
+                grp = self.reports.find_one(
+                    {"group_link": {"$regex": f"^{re.escape(gl)}$", "$options": "i"}},
+                    {"_id": 0}, sort=[("report_id", -1)],
+                )
+                if grp:
+                    return grp, "group"
+            return None, ""
+        with self._lock:
+            if ml and ml not in skip_msgs:
+                for r in reversed(self._data["reports"]):
+                    if str(r.get("msg_link", "")).strip().lower().rstrip("/") == ml:
+                        return dict(r), "message"
+            if gl:
+                for r in reversed(self._data["reports"]):
+                    if str(r.get("group_link", "")).strip().lower().rstrip("/") == gl:
+                        return dict(r), "group"
+        return None, ""
+
+    def search_reports(self, query: str, limit: int = 12) -> list:
+        q = (query or "").strip()
+        if not q:
+            return []
+        rid_raw = q.upper().replace("#RPT-", "").replace("RPT-", "").replace("#", "").strip()
+        clean_user = q.lstrip("@").strip() or q
+        if self.use_mongo:
+            ors = [
+                {"group_link": {"$regex": re.escape(clean_user), "$options": "i"}},
+                {"msg_link": {"$regex": re.escape(q), "$options": "i"}},
+                {"reason": {"$regex": re.escape(q), "$options": "i"}},
+                {"category": {"$regex": re.escape(q), "$options": "i"}},
+                {"assigned_label": {"$regex": re.escape(q), "$options": "i"}},
+            ]
+            if rid_raw.isdigit() and len(rid_raw) <= 9:
+                ors.insert(0, {"report_id": int(rid_raw)})
+            return list(self.reports.find({"$or": ors}, {"_id": 0}).sort("report_id", -1).limit(limit))
+        ql, ul = q.lower(), clean_user.lower()
+        out = []
+        with self._lock:
+            for r in reversed(self._data["reports"]):
+                if rid_raw.isdigit() and len(rid_raw) <= 9 and int(r.get("report_id", -1)) == int(rid_raw):
+                    out.append(dict(r))
+                    continue
+                hay = " ".join([
+                    str(r.get("group_link", "")),
+                    str(r.get("msg_link", "")),
+                    str(r.get("reason", "")),
+                    str(r.get("category", "")),
+                    str(r.get("assigned_label", "")),
+                ]).lower()
+                if ql in hay or ul in str(r.get("group_link", "")).lower():
+                    out.append(dict(r))
+        return out[:limit]
 
     def save_template(self, title: str, category: str, reason: str, created_by: int) -> dict:
         tid = self._next_id("template_id")
