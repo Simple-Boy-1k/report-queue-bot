@@ -17,6 +17,9 @@ state_lock = threading.Lock()
 def is_owner(user_id: int) -> bool:
     return int(user_id) == config.OWNER_ID
 
+def has_access(user_id: int) -> bool:
+    return is_owner(user_id) or db.is_admin(user_id)
+
 def set_state(user_id: int, data: dict) -> None:
     with state_lock:
         user_states[user_id] = data
@@ -28,6 +31,13 @@ def get_state(user_id: int):
 def pop_state(user_id: int):
     with state_lock:
         return user_states.pop(user_id, None)
+
+def fetch_user_meta(user_id: int) -> tuple:
+    try:
+        chat = bot.get_chat(int(user_id))
+        return (chat.username or "", chat.first_name or "")
+    except Exception:
+        return ("", "")
 
 def safe_edit(call, text: str, reply_markup=None) -> None:
     try:
@@ -45,30 +55,65 @@ def safe_edit(call, text: str, reply_markup=None) -> None:
         if "message is not modified" not in str(exc).lower():
             logging.warning("Edit fail: %s", exc)
 
-def home_text(first_name: str) -> str:
+def home_text(first_name: str, uid: int) -> str:
+    role = "Owner" if is_owner(uid) else "Admin"
     mode = "MongoDB" if db.use_mongo else "Local JSON"
     return (
-        "<b>ʀᴇᴘᴏʀᴛ ɪɴᴛᴀᴋᴇ & ʀᴇᴠɪᴇᴡ ʙᴏᴛ</b>\n"
-        f"<blockquote>Welcome <b>{ui.esc(first_name)}</b>!\n"
-        "Suspicious group, message ya screenshot submit karo.\n"
-        "Admin verify karke log channel mein track karega.\n"
-        f"<b>Storage:</b> {mode}</blockquote>"
+        "<b>ʀᴇᴘᴏʀᴛ ɪɴᴛᴀᴋᴇ & ᴠᴀᴜʟᴛ ʙᴏᴛ</b>\n<blockquote>"
+        f"Welcome <b>{ui.esc(first_name)}</b>!\n"
+        f"<b>Role:</b> {role} | <b>Storage:</b> {mode}\n\n"
+        "• Green = Save / Verify / Duty ON\n"
+        "• Blue = View / Assigned / Reassign\n"
+        "• Red = Delete / Reject / Duty OFF / Admins</blockquote>"
     )
 
-def admin_stats_text() -> str:
+def stats_text() -> str:
     s = db.get_stats()
     mode = "MongoDB" if db.use_mongo else "Local JSON"
     return (
-        "<b>ᴏᴡɴᴇʀ ᴘᴀɴᴇʟ</b>\n<blockquote>"
+        "<b>ʀᴇᴘᴏʀᴛ ꜱᴛᴀᴛꜱ</b>\n<blockquote>"
         f"<b>Total Reports:</b> {s['total']}\n<b>Pending:</b> {s['pending']}\n"
         f"<b>Verified:</b> {s['verified']}\n<b>Rejected:</b> {s['rejected']}\n"
-        f"<b>Users:</b> {s['users']}\n<b>Storage:</b> {mode}</blockquote>"
+        f"<b>Saved Templates:</b> {s['templates']}\n"
+        f"<b>Admins (ON/Total):</b> {s['active_admins']}/{s['admins']}\n"
+        f"<b>Storage:</b> {mode}</blockquote>"
     )
+
+def admins_panel_text() -> str:
+    admins = db.list_admins()
+    lines = [
+        "<b>ᴍᴀɴᴀɢᴇ ᴀᴅᴍɪɴꜱ (ᴏᴡɴᴇʀ ᴏɴʟʏ)</b>\n<blockquote>",
+        f"<b>Owner ID:</b> <code>{config.OWNER_ID}</code>",
+    ]
+    if admins:
+        lines.append(f"<b>Added Admins ({len(admins)}):</b>")
+        for a in admins:
+            st = "ON" if a.get("active", True) else "OFF"
+            cnt = int(a.get("assigned_count", 0))
+            lines.append(f"• {ui.esc(ui.admin_label(a))} (<code>{a['user_id']}</code>) — <b>{st}</b> | Tickets: {cnt}")
+        lines.append("\nTap ON/OFF button to toggle auto-assign duty.")
+    else:
+        lines.append("Abhi koi extra admin add nahi hai.")
+    lines.append("</blockquote>")
+    return "\n".join(lines)
+
+def notify_assigned_admin(admin_id: int, report: dict) -> bool:
+    try:
+        card = f"<b>ɴᴇᴡ ᴛɪᴄᴋᴇᴛ ᴀꜱꜱɪɢɴᴇᴅ</b>\n{ui.format_report_card(report)}"
+        kb = ui.report_detail_kb(report, include_back=True)
+        if report.get("evidence_file_id"):
+            bot.send_photo(admin_id, report["evidence_file_id"], caption=card, reply_markup=kb)
+        else:
+            bot.send_message(admin_id, card, reply_markup=kb, disable_web_page_preview=True)
+        return True
+    except Exception as exc:
+        logging.warning("Assign DM fail (%s): %s", admin_id, exc)
+        return False
 
 def send_report_to_log(report: dict) -> None:
     if config.LOG_CHANNEL_ID == 0:
         return
-    card, kb = ui.format_report_card(report), ui.review_kb(report, include_actions=True)
+    card, kb = ui.format_report_card(report), ui.report_detail_kb(report, include_back=False)
     try:
         if report.get("evidence_file_id"):
             bot.send_photo(config.LOG_CHANNEL_ID, report["evidence_file_id"], caption=card, reply_markup=kb)
@@ -77,181 +122,395 @@ def send_report_to_log(report: dict) -> None:
     except Exception as exc:
         logging.error("Log channel send error: %s", exc)
 
-def track_user(message) -> None:
-    u = message.from_user
-    if u:
-        db.add_user(u.id, u.username or "", u.first_name or "")
+def show_reports_list(call, flt: str = "all") -> None:
+    if flt == "assigned":
+        items = db.list_reports(assigned_to=call.from_user.id, limit=12)
+    else:
+        items = db.list_reports(status=None if flt == "all" else flt, limit=12)
+    title = f"<b>ꜱᴀᴠᴇᴅ ʀᴇᴘᴏʀᴛꜱ ({flt.upper()})</b>\n<blockquote>"
+    body = "Is filter mein koi report nahi hai.</blockquote>" if not items else f"Total shown: {len(items)}. Details, Verify, Reject, Reassign ya Delete ke liye tap karo.</blockquote>"
+    safe_edit(call, title + body, ui.reports_list_kb(items, flt, is_owner(call.from_user.id)))
+
+def show_templates_list(call) -> None:
+    items = db.list_templates(limit=16)
+    body = "Apne saved report reasons select karo ya naya template add karo." if items else "Abhi koi template save nahi hai."
+    safe_edit(call, f"<b>ʀᴇᴘᴏʀᴛ ᴛᴇᴍᴘʟᴀᴛᴇꜱ</b>\n<blockquote>{body}</blockquote>", ui.templates_list_kb(items))
+
+def show_admins_panel(call) -> None:
+    safe_edit(call, admins_panel_text(), ui.admins_kb(db.list_admins()))
+
+@bot.message_handler(
+    content_types=["text", "photo", "document", "video", "sticker"],
+    func=lambda m: (
+        m.from_user is not None
+        and not has_access(m.from_user.id)
+        and (m.chat.type == "private" or (m.text or "").startswith("/"))
+    ),
+)
+def block_unauthorized(message):
+    bot.send_message(
+        message.chat.id,
+        "<b>Access Denied</b>\n<blockquote>Ye bot sirf Owner aur authorized Admins ke liye hai.</blockquote>",
+    )
 
 @bot.message_handler(commands=["start"])
 def cmd_start(message):
-    track_user(message)
-    pop_state(message.from_user.id)
-    bot.send_message(
-        message.chat.id, home_text(message.from_user.first_name or "User"),
-        reply_markup=ui.main_menu_kb(is_owner(message.from_user.id)),
-    )
+    uid = message.from_user.id
+    pop_state(uid)
+    bot.send_message(message.chat.id, home_text(message.from_user.first_name or "Admin", uid), reply_markup=ui.main_menu_kb(is_owner(uid)))
 
 @bot.message_handler(commands=["cancel"])
 def cmd_cancel(message):
-    pop_state(message.from_user.id)
-    bot.send_message(
-        message.chat.id, "Active report draft cancel ho gaya.",
-        reply_markup=ui.main_menu_kb(is_owner(message.from_user.id)),
-    )
+    uid = message.from_user.id
+    pop_state(uid)
+    bot.send_message(message.chat.id, "Active draft cancel ho gaya.", reply_markup=ui.main_menu_kb(is_owner(uid)))
 
-@bot.message_handler(commands=["report"])
-def cmd_report(message):
-    track_user(message)
+@bot.message_handler(commands=["report", "save"])
+def cmd_save_report(message):
     set_state(message.from_user.id, {"step": "category"})
-    bot.send_message(message.chat.id, "<b>Step 1/4:</b> Report category select karo:", reply_markup=ui.category_kb())
+    bot.send_message(message.chat.id, "<b>Step 1/4:</b> Report category select karo:", reply_markup=ui.category_kb("cat"))
 
-@bot.message_handler(commands=["myreports"])
-def cmd_myreports(message):
-    track_user(message)
-    items = db.get_user_reports(message.from_user.id, limit=5)
-    if not items:
-        bot.send_message(message.chat.id, "Tumne abhi tak koi report submit nahi ki.")
-        return
-    lines = ["<b>ᴛᴜᴍʜᴀʀɪ ʀᴇᴄᴇɴᴛ ʀᴇᴘᴏʀᴛꜱ</b>\n<blockquote>"]
-    for r in items:
-        lines.append(f"• <b>#RPT-{r['report_id']}</b> — {ui.esc(ui.STATUS_LABELS.get(r['status'], r['status']))} ({ui.esc(r['category'])})")
-    lines.append("</blockquote>")
-    bot.send_message(message.chat.id, "\n".join(lines))
+@bot.message_handler(commands=["saved"])
+def cmd_saved(message):
+    items = db.list_reports(None, limit=12)
+    msg = f"<b>ꜱᴀᴠᴇᴅ ʀᴇᴘᴏʀᴛꜱ (ALL)</b>\n<blockquote>Total shown: {len(items)}</blockquote>"
+    bot.send_message(message.chat.id, msg, reply_markup=ui.reports_list_kb(items, "all", is_owner(message.from_user.id)))
+
+@bot.message_handler(commands=["assigned"])
+def cmd_assigned(message):
+    items = db.list_reports(assigned_to=message.from_user.id, limit=12)
+    msg = f"<b>ᴍʏ ᴀꜱꜱɪɢɴᴇᴅ ᴛɪᴄᴋᴇᴛꜱ</b>\n<blockquote>Total shown: {len(items)}</blockquote>"
+    bot.send_message(message.chat.id, msg, reply_markup=ui.reports_list_kb(items, "assigned", is_owner(message.from_user.id)))
+
+@bot.message_handler(commands=["templates"])
+def cmd_templates(message):
+    items = db.list_templates(limit=16)
+    body = "Saved template chuno ya naya add karo." if items else "Abhi koi template save nahi hai."
+    bot.send_message(message.chat.id, f"<b>ʀᴇᴘᴏʀᴛ ᴛᴇᴍᴘʟᴀᴛᴇꜱ</b>\n<blockquote>{body}</blockquote>", reply_markup=ui.templates_list_kb(items))
+
+@bot.message_handler(commands=["stats"])
+def cmd_stats(message):
+    bot.send_message(message.chat.id, stats_text(), reply_markup=ui.stats_kb())
 
 @bot.message_handler(commands=["status"])
 def cmd_status(message):
-    track_user(message)
     parts = (message.text or "").split()
     if len(parts) < 2:
-        bot.send_message(message.chat.id, "Use: <code>/status 1</code> (ticket number dalo).")
+        bot.send_message(message.chat.id, "Use: <code>/status 1</code>")
         return
-    raw_id = parts[1].upper().replace("#RPT-", "").replace("RPT-", "").strip()
-    if not raw_id.isdigit():
-        bot.send_message(message.chat.id, "Valid numeric ticket ID dalo. Example: <code>/status 1</code>")
-        return
-    report = db.get_report(int(raw_id))
+    raw = parts[1].upper().replace("#RPT-", "").replace("RPT-", "").strip()
+    report = db.get_report(int(raw)) if raw.isdigit() else None
     if not report:
-        bot.send_message(message.chat.id, f"Ticket #RPT-{raw_id} nahi mila.")
+        bot.send_message(message.chat.id, f"Ticket #RPT-{ui.esc(raw)} nahi mila.")
         return
-    if report["user_id"] != message.from_user.id and not is_owner(message.from_user.id):
-        bot.send_message(message.chat.id, "Sirf apna ticket ya owner sab ticket dekh sakta hai.")
-        return
-    bot.send_message(
-        message.chat.id, ui.format_report_card(report),
-        reply_markup=ui.review_kb(report, include_actions=is_owner(message.from_user.id)),
-        disable_web_page_preview=True,
-    )
+    card, kb = ui.format_report_card(report), ui.report_detail_kb(report)
+    if report.get("evidence_file_id"):
+        bot.send_photo(message.chat.id, report["evidence_file_id"], caption=card, reply_markup=kb)
+    else:
+        bot.send_message(message.chat.id, card, reply_markup=kb, disable_web_page_preview=True)
 
-@bot.message_handler(commands=["admin"])
-def cmd_admin(message):
+@bot.message_handler(commands=["admin", "admins"])
+def cmd_admins(message):
     if not is_owner(message.from_user.id):
-        bot.send_message(message.chat.id, "Ye command sirf bot owner ke liye hai.")
+        bot.send_message(message.chat.id, "Ye command sirf Bot Owner ke liye hai.")
         return
-    bot.send_message(message.chat.id, admin_stats_text(), reply_markup=ui.admin_menu_kb())
+    bot.send_message(message.chat.id, admins_panel_text(), reply_markup=ui.admins_kb(db.list_admins()))
+
+@bot.message_handler(commands=["addadmin"])
+def cmd_addadmin(message):
+    if not is_owner(message.from_user.id):
+        bot.send_message(message.chat.id, "Sirf Bot Owner admin add kar sakta hai.")
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.send_message(message.chat.id, "Use: <code>/addadmin 1234567890</code>")
+        return
+    target = int(parts[1])
+    if target == config.OWNER_ID:
+        bot.send_message(message.chat.id, "Owner pehle se full access par hai.")
+        return
+    uname, fname = fetch_user_meta(target)
+    db.add_admin(target, message.from_user.id, uname, fname)
+    try:
+        bot.send_message(target, "Tumhe is Report Bot mein <b>Admin</b> permission mili hai. /start bhejo.")
+    except Exception:
+        pass
+    bot.send_message(message.chat.id, f"Admin added (Duty ON): <code>{target}</code>\n\n{admins_panel_text()}", reply_markup=ui.admins_kb(db.list_admins()))
+
+@bot.message_handler(commands=["toggleadmin"])
+def cmd_toggleadmin(message):
+    if not is_owner(message.from_user.id):
+        bot.send_message(message.chat.id, "Sirf Bot Owner duty toggle kar sakta hai.")
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.send_message(message.chat.id, "Use: <code>/toggleadmin 1234567890</code>")
+        return
+    updated = db.toggle_admin(int(parts[1]))
+    if not updated:
+        bot.send_message(message.chat.id, "Ye ID admin list mein nahi mili.")
+        return
+    st = "ON" if updated.get("active", True) else "OFF"
+    bot.send_message(message.chat.id, f"Admin <code>{parts[1]}</code> Duty: <b>{st}</b>\n\n{admins_panel_text()}", reply_markup=ui.admins_kb(db.list_admins()))
+
+@bot.message_handler(commands=["deladmin"])
+def cmd_deladmin(message):
+    if not is_owner(message.from_user.id):
+        bot.send_message(message.chat.id, "Sirf Bot Owner admin remove kar sakta hai.")
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.send_message(message.chat.id, "Use: <code>/deladmin 1234567890</code>")
+        return
+    ok = db.remove_admin(int(parts[1]))
+    txt = f"Admin removed: <code>{parts[1]}</code>" if ok else "Ye ID admin list mein nahi mili."
+    bot.send_message(message.chat.id, f"{txt}\n\n{admins_panel_text()}", reply_markup=ui.admins_kb(db.list_admins()))
 
 @bot.callback_query_handler(func=lambda c: True)
 def handle_callback(call):
     uid, data = call.from_user.id, call.data or ""
-    try:
-        bot.answer_callback_query(call.id)
-    except ApiTelegramException:
-        pass
-
-    if data == "menu:home":
-        pop_state(uid)
-        safe_edit(call, home_text(call.from_user.first_name or "User"), ui.main_menu_kb(is_owner(uid)))
-    elif data == "menu:report":
-        set_state(uid, {"step": "category"})
-        safe_edit(call, "<b>Step 1/4:</b> Report category select karo:", ui.category_kb())
-    elif data == "menu:my":
-        items = db.get_user_reports(uid, limit=5)
-        if not items:
-            safe_edit(call, "Tumne abhi tak koi report submit nahi ki.", ui.main_menu_kb(is_owner(uid)))
+    answered = {"done": False}
+    def ack(text=None, alert=False):
+        if answered["done"]:
             return
-        lines = ["<b>ᴛᴜᴍʜᴀʀɪ ʀᴇᴄᴇɴᴛ ʀᴇᴘᴏʀᴛꜱ</b>\n<blockquote>"]
-        for r in items:
-            lines.append(f"• <b>#RPT-{r['report_id']}</b> — {ui.esc(ui.STATUS_LABELS.get(r['status'], r['status']))} ({ui.esc(r['category'])})")
-        lines.append("</blockquote>")
-        safe_edit(call, "\n".join(lines), ui.main_menu_kb(is_owner(uid)))
-    elif data == "menu:status":
-        safe_edit(call, "Ticket check karne ke liye bhejo:\n<code>/status 1</code>", ui.main_menu_kb(is_owner(uid)))
-    elif data == "menu:tips":
-        tips = (
-            "<b>ᴏꜰꜰɪᴄɪᴀʟ ʀᴇᴘᴏʀᴛɪɴɢ ꜱᴛᴇᴘꜱ</b>\n<blockquote>"
-            "1. Telegram mein offending message par tap karke <b>Report</b> chuno.\n"
-            "2. Evidence links aur screenshots safe rakho.\n"
-            "3. Serious crime ke liye <b>cybercrime.gov.in</b> par complaint karo ya <b>112</b> call karo.</blockquote>"
-        )
-        safe_edit(call, tips, ui.main_menu_kb(is_owner(uid)))
-    elif data in ("menu:admin", "adm:stats") and is_owner(uid):
-        safe_edit(call, admin_stats_text(), ui.admin_menu_kb())
-    elif data == "adm:pending" and is_owner(uid):
-        pending = db.get_pending(limit=10)
-        if not pending:
-            safe_edit(call, "<b>Pending Queue khali hai.</b>", ui.admin_menu_kb())
-            return
-        safe_edit(call, f"<b>Pending Reports ({len(pending)}):</b> Ticket chuno.", ui.pending_list_kb(pending))
-    elif data.startswith("adm:view:") and is_owner(uid):
-        parts = data.split(":")
-        raw = parts[2] if len(parts) == 3 else ""
-        report = db.get_report(int(raw)) if raw.isdigit() else None
-        if not report:
-            safe_edit(call, "Ticket nahi mila.", ui.admin_menu_kb())
-            return
-        card, kb = ui.format_report_card(report), ui.review_kb(report, include_actions=True)
-        if report.get("evidence_file_id"):
-            bot.send_photo(call.message.chat.id, report["evidence_file_id"], caption=card, reply_markup=kb)
-        else:
-            bot.send_message(call.message.chat.id, card, reply_markup=kb, disable_web_page_preview=True)
-    elif (data.startswith("adm:verify:") or data.startswith("adm:reject:")) and is_owner(uid):
-        parts = data.split(":")
-        if len(parts) != 3 or not parts[2].isdigit():
-            return
-        st = "verified" if parts[1] == "verify" else "rejected"
-        updated = db.update_status(int(parts[2]), st, uid)
-        if not updated:
-            return
-        safe_edit(call, ui.format_report_card(updated), ui.review_kb(updated, include_actions=False))
+        answered["done"] = True
         try:
-            bot.send_message(updated["user_id"], f"Ticket <b>#RPT-{updated['report_id']}</b> update hua: <b>{ui.esc(ui.STATUS_LABELS.get(st, st))}</b>")
-        except Exception as exc:
-            logging.warning("User notify fail: %s", exc)
-    elif data.startswith("cat:"):
-        cat = data.split(":", 1)[1]
-        if cat in ui.CATEGORIES:
-            set_state(uid, {"step": "group_link", "category": cat})
-            safe_edit(call, f"<b>Category:</b> {ui.esc(ui.CATEGORIES[cat])}\n\n<b>Step 2/4:</b> Group/Channel link ya <code>@username</code> bhejo:", ui.cancel_kb())
-    elif data == "step:skip_msg":
-        state = get_state(uid)
-        if state and state.get("step") == "msg_link":
-            state.update({"msg_link": "N/A", "evidence_file_id": "", "step": "reason"})
-            set_state(uid, state)
-            safe_edit(call, "<b>Step 4/4:</b> Short reason/detail likho (max 400 chars):", ui.cancel_kb())
-    elif data == "step:cancel":
-        pop_state(uid)
-        safe_edit(call, "Report draft cancel ho gaya.", ui.main_menu_kb(is_owner(uid)))
-    elif data == "step:confirm":
-        with state_lock:
-            state = user_states.get(uid)
-            if not state or state.get("step") != "confirm":
+            bot.answer_callback_query(call.id, text=text, show_alert=alert)
+        except ApiTelegramException:
+            pass
+
+    try:
+        if not has_access(uid):
+            ack("Access Denied! Sirf Owner/Admin allow hai.", True)
+            return
+
+        if data == "menu:home":
+            pop_state(uid)
+            safe_edit(call, home_text(call.from_user.first_name or "Admin", uid), ui.main_menu_kb(is_owner(uid)))
+        elif data == "menu:save":
+            set_state(uid, {"step": "category"})
+            safe_edit(call, "<b>Step 1/4:</b> Report category select karo:", ui.category_kb("cat"))
+        elif data == "menu:saved":
+            pop_state(uid)
+            show_reports_list(call, "all")
+        elif data == "menu:assigned":
+            pop_state(uid)
+            show_reports_list(call, "assigned")
+        elif data == "menu:templates":
+            pop_state(uid)
+            show_templates_list(call)
+        elif data == "menu:stats":
+            pop_state(uid)
+            safe_edit(call, stats_text(), ui.stats_kb())
+        elif data == "menu:tips":
+            tips = (
+                "<b>ᴏꜰꜰɪᴄɪᴀʟ ʀᴇᴘᴏʀᴛɪɴɢ ꜱᴛᴇᴘꜱ</b>\n<blockquote>"
+                "1. Telegram app mein offending message par tap karke <b>Report</b> chuno.\n"
+                "2. Evidence links aur screenshots yahan save karke organized rakho.\n"
+                "3. Serious crime ke liye <b>cybercrime.gov.in</b> par complaint karo ya <b>112</b> call karo.</blockquote>"
+            )
+            safe_edit(call, tips, ui.main_menu_kb(is_owner(uid)))
+        elif data == "menu:admins" or data.startswith("adm:"):
+            if not is_owner(uid):
+                ack("Sirf Bot Owner allow hai!", True)
                 return
-            state = user_states.pop(uid)
-        saved = db.save_report(
-            uid, call.from_user.username or "", state["category"],
-            state["group_link"], state["msg_link"], state["reason"], state.get("evidence_file_id", ""),
-        )
-        send_report_to_log(saved)
-        safe_edit(
-            call,
-            f"<b>Report Submit Ho Gayi!</b>\n<blockquote><b>Ticket ID:</b> <code>#RPT-{saved['report_id']}</code>\n"
-            f"<b>Status:</b> Pending Review\nCheck: <code>/status {saved['report_id']}</code></blockquote>",
-            ui.main_menu_kb(is_owner(uid)),
-        )
+            if data == "menu:admins":
+                pop_state(uid)
+                show_admins_panel(call)
+            elif data == "adm:add":
+                set_state(uid, {"step": "add_admin"})
+                safe_edit(call, "<b>Add Admin:</b> Naye admin ka numeric Telegram User ID bhejo (e.g. <code>1234567890</code>):", ui.cancel_kb())
+            elif data.startswith("adm:toggle:"):
+                parts = data.split(":")
+                if len(parts) == 3 and parts[2].isdigit():
+                    updated = db.toggle_admin(int(parts[2]))
+                    if updated:
+                        st = "ON" if updated.get("active", True) else "OFF"
+                        ack(f"Duty {st}: {ui.admin_label(updated)}", False)
+                    show_admins_panel(call)
+            elif data.startswith("adm:delask:"):
+                parts = data.split(":")
+                if len(parts) == 3 and parts[2].isdigit():
+                    safe_edit(call, f"<b>Remove Admin <code>{parts[2]}</code>?</b>", ui.yes_no_kb(f"adm:del:{parts[2]}", "menu:admins", "Yes, Remove"))
+            elif data.startswith("adm:del:"):
+                parts = data.split(":")
+                if len(parts) == 3 and parts[2].isdigit():
+                    db.remove_admin(int(parts[2]))
+                show_admins_panel(call)
+        elif data.startswith("rep:list:"):
+            flt = data.split(":", 2)[2]
+            if flt not in ("all", "pending", "verified", "rejected", "assigned"):
+                flt = "all"
+            show_reports_list(call, flt)
+        elif data.startswith("rep:view:"):
+            parts = data.split(":")
+            report = db.get_report(int(parts[2])) if len(parts) == 3 and parts[2].isdigit() else None
+            if not report:
+                safe_edit(call, "Report nahi mila ya delete ho chuka hai.", ui.stats_kb())
+                return
+            card, kb = ui.format_report_card(report), ui.report_detail_kb(report)
+            if report.get("evidence_file_id"):
+                bot.send_photo(call.message.chat.id, report["evidence_file_id"], caption=card, reply_markup=kb)
+            else:
+                safe_edit(call, card, kb)
+        elif data.startswith("rep:verify:") or data.startswith("rep:reject:"):
+            parts = data.split(":")
+            if len(parts) == 3 and parts[2].isdigit():
+                st = "verified" if parts[1] == "verify" else "rejected"
+                updated = db.update_status(int(parts[2]), st, uid)
+                if updated:
+                    in_log = call.message.chat.id == config.LOG_CHANNEL_ID
+                    safe_edit(call, ui.format_report_card(updated), ui.report_detail_kb(updated, include_back=not in_log))
+        elif data.startswith("rep:reassign:"):
+            parts = data.split(":")
+            if len(parts) == 3 and parts[2].isdigit():
+                rid = int(parts[2])
+                report = db.get_report(rid)
+                if not report:
+                    ack("Report nahi mila.", True)
+                    return
+                chosen = db.pick_next_admin(exclude_id=report.get("assigned_to"))
+                if not chosen:
+                    ack("Koi Duty ON admin nahi hai! Manage Admins se ON karo.", True)
+                    return
+                lbl = ui.admin_label(chosen)
+                updated = db.assign_report(rid, chosen["user_id"], lbl)
+                if updated:
+                    notify_assigned_admin(chosen["user_id"], updated)
+                    in_log = call.message.chat.id == config.LOG_CHANNEL_ID
+                    safe_edit(call, ui.format_report_card(updated), ui.report_detail_kb(updated, include_back=not in_log))
+                    ack(f"Assigned to {lbl}", False)
+        elif data.startswith("rep:delask:"):
+            parts = data.split(":")
+            if len(parts) == 3 and parts[2].isdigit():
+                safe_edit(call, f"<b>Delete #RPT-{parts[2]}?</b>\nYe permanently remove ho jayega.", ui.yes_no_kb(f"rep:del:{parts[2]}", f"rep:view:{parts[2]}"))
+        elif data.startswith("rep:del:"):
+            parts = data.split(":")
+            if len(parts) == 3 and parts[2].isdigit():
+                db.delete_report(int(parts[2]))
+                safe_edit(call, f"<b>Report #RPT-{parts[2]} delete ho gaya.</b>", ui.stats_kb())
+        elif data == "rep:clearask:rejected":
+            safe_edit(call, "<b>Saare Rejected reports clear karein?</b>", ui.yes_no_kb("rep:clear:rejected", "rep:list:rejected", "Yes, Clear"))
+        elif data == "rep:clear:rejected":
+            n = db.clear_reports("rejected")
+            safe_edit(call, f"<b>{n} rejected reports delete ho gaye.</b>", ui.stats_kb())
+        elif data in ("rep:clearask:all", "rep:clear:all"):
+            if not is_owner(uid):
+                ack("Sirf Bot Owner Clear All kar sakta hai!", True)
+                return
+            if data == "rep:clearask:all":
+                safe_edit(call, "<b>WARNING: Saare saved reports delete karein?</b>", ui.yes_no_kb("rep:clear:all", "rep:list:all", "Yes, Clear All"))
+            else:
+                n = db.clear_reports(None)
+                safe_edit(call, f"<b>All clear: {n} reports delete ho gaye.</b>", ui.stats_kb())
+        elif data == "tpl:add":
+            set_state(uid, {"step": "tpl_category"})
+            safe_edit(call, "<b>New Template (1/3):</b> Category select karo:", ui.category_kb("tplcat"))
+        elif data.startswith("tplcat:"):
+            cat = data.split(":", 1)[1]
+            if cat in ui.CATEGORIES:
+                set_state(uid, {"step": "tpl_title", "category": cat})
+                safe_edit(call, f"<b>Category:</b> {ui.esc(ui.CATEGORIES[cat])}\n\n<b>New Template (2/3):</b> Short title bhejo (max 40 chars):", ui.cancel_kb())
+        elif data.startswith("tpl:view:"):
+            parts = data.split(":")
+            tpl = db.get_template(int(parts[2])) if len(parts) == 3 and parts[2].isdigit() else None
+            if not tpl:
+                show_templates_list(call)
+                return
+            safe_edit(call, ui.format_template_card(tpl), ui.template_detail_kb(tpl["template_id"]))
+        elif data.startswith("tpl:use:"):
+            parts = data.split(":")
+            tpl = db.get_template(int(parts[2])) if len(parts) == 3 and parts[2].isdigit() else None
+            if not tpl:
+                show_templates_list(call)
+                return
+            set_state(uid, {"step": "group_link", "category": tpl["category"], "preset_reason": tpl["reason"]})
+            safe_edit(call, f"<b>Template Active:</b> {ui.esc(tpl['title'])}\n\n<b>Step 1/2:</b> Group/Channel link ya <code>@username</code> bhejo:", ui.cancel_kb())
+        elif data.startswith("tpl:delask:"):
+            parts = data.split(":")
+            if len(parts) == 3 and parts[2].isdigit():
+                safe_edit(call, f"<b>Delete Template #{parts[2]}?</b>", ui.yes_no_kb(f"tpl:del:{parts[2]}", f"tpl:view:{parts[2]}"))
+        elif data.startswith("tpl:del:"):
+            parts = data.split(":")
+            if len(parts) == 3 and parts[2].isdigit():
+                db.delete_template(int(parts[2]))
+            show_templates_list(call)
+        elif data.startswith("cat:"):
+            cat = data.split(":", 1)[1]
+            if cat in ui.CATEGORIES:
+                set_state(uid, {"step": "group_link", "category": cat})
+                safe_edit(call, f"<b>Category:</b> {ui.esc(ui.CATEGORIES[cat])}\n\n<b>Step 2/4:</b> Group/Channel link ya <code>@username</code> bhejo:", ui.cancel_kb())
+        elif data == "step:skip_msg":
+            state = get_state(uid)
+            if state and state.get("step") == "msg_link":
+                state.update({"msg_link": "N/A", "evidence_file_id": ""})
+                if state.get("preset_reason"):
+                    state.update({"reason": state["preset_reason"], "step": "confirm"})
+                    set_state(uid, state)
+                    preview = (
+                        "<b>Confirm Report</b>\n<blockquote>"
+                        f"<b>Category:</b> {ui.esc(ui.CATEGORIES.get(state['category'], state['category']))}\n"
+                        f"<b>Group:</b> {ui.esc(state['group_link'])}\n"
+                        f"<b>Message:</b> N/A\n"
+                        f"<b>Reason:</b> {ui.esc(state['reason'])}\n"
+                        "<b>Assign:</b> Auto (next Duty ON admin)</blockquote>"
+                    )
+                    safe_edit(call, preview, ui.confirm_kb())
+                else:
+                    state["step"] = "reason"
+                    set_state(uid, state)
+                    safe_edit(call, "<b>Step 4/4:</b> Report reason/detail likho (max 400 chars):", ui.cancel_kb())
+        elif data == "step:cancel":
+            pop_state(uid)
+            safe_edit(call, "Active draft cancel ho gaya.", ui.main_menu_kb(is_owner(uid)))
+        elif data == "step:confirm":
+            with state_lock:
+                state = user_states.get(uid)
+                if not state or state.get("step") != "confirm":
+                    return
+                state = user_states.pop(uid)
+            assignee = db.pick_next_admin()
+            a_id = assignee["user_id"] if assignee else None
+            a_lbl = ui.admin_label(assignee) if assignee else ""
+            saved = db.save_report(
+                uid, call.from_user.username or "", state["category"],
+                state["group_link"], state["msg_link"], state["reason"],
+                state.get("evidence_file_id", ""), a_id, a_lbl,
+            )
+            send_report_to_log(saved)
+            if assignee:
+                dm_ok = notify_assigned_admin(a_id, saved)
+                dm_note = " (DM sent)" if dm_ok else " (DM failed — admin /start karein)"
+                assign_info = f"{ui.esc(a_lbl)} (<code>{a_id}</code>){dm_note}"
+            else:
+                assign_info = "Unassigned (No Duty ON admin)"
+            safe_edit(
+                call,
+                f"<b>Report Save Ho Gayi!</b>\n<blockquote>"
+                f"<b>Ticket ID:</b> <code>#RPT-{saved['report_id']}</code>\n"
+                f"<b>Assigned:</b> {assign_info}\n"
+                f"<b>Check:</b> <code>/status {saved['report_id']}</code></blockquote>",
+                ui.after_save_kb(saved["report_id"]),
+            )
+    finally:
+        ack()
+
+def send_confirm_preview(chat_id: int, state: dict) -> None:
+    preview = (
+        "<b>Confirm Report</b>\n<blockquote>"
+        f"<b>Category:</b> {ui.esc(ui.CATEGORIES.get(state['category'], state['category']))}\n"
+        f"<b>Group:</b> {ui.esc(state['group_link'])}\n"
+        f"<b>Message:</b> {ui.esc(state['msg_link'])}\n"
+        f"<b>Reason:</b> {ui.esc(state['reason'])}\n"
+        "<b>Assign:</b> Auto (next Duty ON admin)</blockquote>"
+    )
+    bot.send_message(chat_id, preview, reply_markup=ui.confirm_kb(), disable_web_page_preview=True)
 
 @bot.message_handler(
     content_types=["text", "photo"],
     func=lambda m: (
         m.chat.type == "private" and m.from_user is not None
+        and has_access(m.from_user.id)
         and get_state(m.from_user.id) is not None
         and not (m.text or "").startswith("/")
     ),
@@ -260,43 +519,72 @@ def handle_steps(message):
     uid, state = message.from_user.id, get_state(message.from_user.id)
     if not state:
         return
-    step = state.get("step")
-    if step == "group_link":
-        link = ui.normalize_tg_link(message.text or "")
+    step, text = state.get("step"), (message.text or "").strip()
+
+    if step == "add_admin" and is_owner(uid):
+        if not text.isdigit():
+            bot.send_message(message.chat.id, "Valid numeric Telegram User ID bhejo.", reply_markup=ui.cancel_kb())
+            return
+        target = int(text)
+        if target == config.OWNER_ID:
+            pop_state(uid)
+            bot.send_message(message.chat.id, "Owner pehle se authorized hai.", reply_markup=ui.admins_kb(db.list_admins()))
+            return
+        uname, fname = fetch_user_meta(target)
+        db.add_admin(target, uid, uname, fname)
+        pop_state(uid)
+        try:
+            bot.send_message(target, "Tumhe is Report Bot mein <b>Admin</b> permission mili hai. /start bhejo.")
+        except Exception:
+            pass
+        bot.send_message(message.chat.id, f"Admin added (Duty ON): <code>{target}</code>\n\n{admins_panel_text()}", reply_markup=ui.admins_kb(db.list_admins()))
+    elif step == "tpl_title":
+        if len(text) < 2:
+            bot.send_message(message.chat.id, "Kam se kam 2 characters ka title likho.", reply_markup=ui.cancel_kb())
+            return
+        state.update({"title": text[:40], "step": "tpl_reason"})
+        set_state(uid, state)
+        bot.send_message(message.chat.id, "<b>New Template (3/3):</b> Ab saved reason/text likho (max 400 chars):", reply_markup=ui.cancel_kb())
+    elif step == "tpl_reason":
+        if len(text) < 5:
+            bot.send_message(message.chat.id, "Kam se kam 5 characters ka reason likho.", reply_markup=ui.cancel_kb())
+            return
+        saved = db.save_template(state["title"], state["category"], text[:400], uid)
+        pop_state(uid)
+        bot.send_message(message.chat.id, f"<b>Template Saved!</b>\n{ui.format_template_card(saved)}", reply_markup=ui.template_detail_kb(saved["template_id"]))
+    elif step == "group_link":
+        link = ui.normalize_tg_link(text)
         if not link:
             bot.send_message(message.chat.id, "Valid Telegram link ya <code>@username</code> bhejo.", reply_markup=ui.cancel_kb())
             return
         state.update({"group_link": link, "step": "msg_link"})
         set_state(uid, state)
-        bot.send_message(message.chat.id, "<b>Step 3/4:</b> Message link bhejo, screenshot bhejo, ya <b>Skip</b> dabao:", reply_markup=ui.msg_link_kb())
+        bot.send_message(message.chat.id, "<b>Step 3/4:</b> Message link bhejo, screenshot photo bhejo, ya <b>Skip</b> dabao:", reply_markup=ui.msg_link_kb())
     elif step == "msg_link":
         if message.photo:
             state["evidence_file_id"] = message.photo[-1].file_id
             state["msg_link"] = ui.normalize_tg_link(message.caption or "") or "Screenshot attached"
         else:
-            msg_link = ui.normalize_tg_link(message.text or "")
+            msg_link = ui.normalize_tg_link(text)
             if not msg_link:
                 bot.send_message(message.chat.id, "Valid message link ya screenshot bhejo, ya <b>Skip</b> dabao.", reply_markup=ui.msg_link_kb())
                 return
             state.update({"msg_link": msg_link, "evidence_file_id": ""})
-        state["step"] = "reason"
-        set_state(uid, state)
-        bot.send_message(message.chat.id, "<b>Step 4/4:</b> Short reason/detail likho (max 400 chars):", reply_markup=ui.cancel_kb())
+        if state.get("preset_reason"):
+            state.update({"reason": state["preset_reason"], "step": "confirm"})
+            set_state(uid, state)
+            send_confirm_preview(message.chat.id, state)
+        else:
+            state["step"] = "reason"
+            set_state(uid, state)
+            bot.send_message(message.chat.id, "<b>Step 4/4:</b> Short reason/detail likho (max 400 chars):", reply_markup=ui.cancel_kb())
     elif step == "reason":
-        text = (message.text or "").strip()
         if len(text) < 5:
             bot.send_message(message.chat.id, "Kam se kam 5 characters ka reason likho.", reply_markup=ui.cancel_kb())
             return
         state.update({"reason": text[:400], "step": "confirm"})
         set_state(uid, state)
-        preview = (
-            "<b>Confirm Report</b>\n<blockquote>"
-            f"<b>Category:</b> {ui.esc(ui.CATEGORIES.get(state['category'], state['category']))}\n"
-            f"<b>Group:</b> {ui.esc(state['group_link'])}\n"
-            f"<b>Message:</b> {ui.esc(state['msg_link'])}\n"
-            f"<b>Reason:</b> {ui.esc(state['reason'])}</blockquote>"
-        )
-        bot.send_message(message.chat.id, preview, reply_markup=ui.confirm_kb(), disable_web_page_preview=True)
+        send_confirm_preview(message.chat.id, state)
 
 if __name__ == "__main__":
     logging.info("Bot start ho raha hai...")
