@@ -62,6 +62,19 @@ def normalize_tg_link(raw: str):
         return f"https://t.me/{m_link.group(1)}"
     return None
 
+def split_tg_link(raw: str) -> tuple:
+    full = normalize_tg_link(raw)
+    if not full:
+        return None, None
+    path = full.split("https://t.me/", 1)[1]
+    if path.startswith(("+", "joinchat/")):
+        return full, "N/A"
+    if path.startswith("c/"):
+        return full, full
+    if "/" in path:
+        return f"https://t.me/{path.split('/', 1)[0]}", full
+    return full, "N/A"
+
 def main_menu_kb(is_owner: bool = False) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup()
     kb.row(
@@ -88,6 +101,32 @@ def category_kb(prefix: str = "cat") -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(*[btn(v, "primary", callback_data=f"{prefix}:{k}") for k, v in CATEGORIES.items()])
     kb.row(btn("Cancel", "danger", callback_data="step:cancel"))
+    return kb
+
+def fast_intake_kb(active_cat: str = "drugs", has_templates: bool = False) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    cat_btns = [
+        btn(f"• {v} •", "success", callback_data=f"fcat:{k}")
+        if k == active_cat else btn(v, "primary", callback_data=f"fcat:{k}")
+        for k, v in CATEGORIES.items()
+    ]
+    kb.add(*cat_btns)
+    bottom = []
+    if has_templates:
+        bottom.append(btn("Use Template", "success", callback_data="ftpl:open"))
+    bottom.append(btn("Cancel", "danger", callback_data="step:cancel"))
+    kb.row(*bottom)
+    return kb
+
+def fast_templates_kb(templates: list) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    btns = [btn(t["title"][:22], "success", callback_data=f"ftpl:apply:{t['template_id']}") for t in templates]
+    if btns:
+        kb.add(*btns)
+    kb.row(
+        btn("Back", "primary", callback_data="ftpl:back"),
+        btn("Cancel", "danger", callback_data="step:cancel"),
+    )
     return kb
 
 def msg_link_kb() -> types.InlineKeyboardMarkup:
@@ -182,10 +221,12 @@ def export_menu_kb() -> types.InlineKeyboardMarkup:
 def report_detail_kb(report: dict, include_back: bool = True) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup()
     links = []
-    if str(report.get("group_link", "")).startswith("https://t.me/"):
-        links.append(btn("Open Group", "primary", url=report["group_link"]))
-    if str(report.get("msg_link", "")).startswith("https://t.me/"):
-        links.append(btn("Open Message", "primary", url=report["msg_link"]))
+    gl = str(report.get("group_link", ""))
+    ml = str(report.get("msg_link", ""))
+    if gl.startswith("https://t.me/"):
+        links.append(btn("Open Group", "primary", url=gl))
+    if ml.startswith("https://t.me/") and ml != gl:
+        links.append(btn("Open Message", "primary", url=ml))
     if links:
         kb.row(*links)
     rid, st = report["report_id"], report.get("status")
@@ -196,11 +237,31 @@ def report_detail_kb(report: dict, include_back: bool = True) -> types.InlineKey
         actions.append(btn("Reject", "danger", callback_data=f"rep:reject:{rid}"))
     if actions:
         kb.row(*actions)
-    kb.row(btn("Reassign", "primary", callback_data=f"rep:reassign:{rid}"))
+    kb.row(
+        btn("Copy Complaint", "success", callback_data=f"rep:copy:{rid}"),
+        btn("Reassign", "primary", callback_data=f"rep:reassign:{rid}"),
+    )
     bottom = [btn("Delete", "danger", callback_data=f"rep:delask:{rid}")]
     if include_back:
         bottom.append(btn("Back to List", "primary", callback_data="rep:list:all"))
     kb.row(*bottom)
+    return kb
+
+def copy_complaint_kb(report: dict) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    links = []
+    gl = str(report.get("group_link", ""))
+    ml = str(report.get("msg_link", ""))
+    if gl.startswith("https://t.me/"):
+        links.append(btn("Open Group", "primary", url=gl))
+    if ml.startswith("https://t.me/") and ml != gl:
+        links.append(btn("Open Message", "primary", url=ml))
+    if links:
+        kb.row(*links)
+    kb.row(
+        btn("View Ticket", "primary", callback_data=f"rep:view:{report['report_id']}"),
+        btn("Export Brief", "success", callback_data="menu:export"),
+    )
     return kb
 
 def templates_list_kb(templates: list) -> types.InlineKeyboardMarkup:
@@ -253,9 +314,12 @@ def after_save_kb(rid: int) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup()
     kb.row(
         btn("View Ticket", "primary", callback_data=f"rep:view:{rid}"),
-        btn("Save Another", "success", callback_data="menu:save"),
+        btn("Copy Complaint", "success", callback_data=f"rep:copy:{rid}"),
     )
-    kb.row(btn("Back to Home", "primary", callback_data="menu:home"))
+    kb.row(
+        btn("Save Another", "success", callback_data="menu:save"),
+        btn("Back to Home", "primary", callback_data="menu:home"),
+    )
     return kb
 
 def format_report_card(r: dict) -> str:
@@ -283,6 +347,24 @@ def format_report_card(r: dict) -> str:
     if r.get("updated_at"):
         lines.append(f"<i>Updated: {esc(r['updated_at'])}</i>")
     return "\n".join(lines)
+
+def format_copy_complaint(r: dict) -> str:
+    cat = CATEGORIES.get(r.get("category", ""), r.get("category", ""))
+    ev = "Screenshot attached (saved in bot/log channel)" if r.get("evidence_file_id") else "None"
+    raw_block = (
+        f"Report Ticket: #RPT-{r.get('report_id', '')}\n"
+        f"Category: {cat}\n"
+        f"Group/Channel: {r.get('group_link', '-')}\n"
+        f"Message Link: {r.get('msg_link', 'N/A')}\n"
+        f"Evidence: {ev}\n"
+        f"Date/Time: {r.get('created_at', '-')}\n"
+        f"Details: {str(r.get('reason', '-')).strip()}"
+    )[:3500]
+    return (
+        f"<b>ᴄᴏᴘʏ-ʀᴇᴀᴅʏ ᴄᴏᴍᴘʟᴀɪɴᴛ (#RPT-{r.get('report_id', '')})</b>\n"
+        f"<pre>{html.escape(raw_block, quote=False)}</pre>\n"
+        "<i>Box par tap karke copy kijiye — Telegram Report box ya cybercrime.gov.in (emergency: 112) mein paste karne ke liye ready.</i>"
+    )
 
 def format_template_card(t: dict) -> str:
     cat = CATEGORIES.get(t["category"], t["category"])

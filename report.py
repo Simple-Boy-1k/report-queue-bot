@@ -63,8 +63,8 @@ def home_text(first_name: str, uid: int) -> str:
         "<b>ʀᴇᴘᴏʀᴛ ɪɴᴛᴀᴋᴇ & ᴠᴀᴜʟᴛ ʙᴏᴛ</b>\n<blockquote>"
         f"Welcome <b>{ui.esc(first_name)}</b>!\n"
         f"<b>Role:</b> {role} | <b>Storage:</b> {mode}\n\n"
-        "• <b>Search:</b> <code>/search keyword</code>\n"
-        "• <b>Export:</b> <code>/export</code> (Copy / CSV / TXT Brief)</blockquote>"
+        "• <b>Fast Flow:</b> Seedha <code>t.me/...</code> link ya <code>@username</code> bhejiye — reason dalte hi ticket + copy-ready complaint ban jayega.\n"
+        "• <b>Search:</b> <code>/search keyword</code> | <b>Export:</b> <code>/export</code></blockquote>"
     )
 
 def stats_text() -> str:
@@ -88,6 +88,21 @@ def export_panel_text() -> str:
         "• <b>CSV File:</b> Excel / Sheets backup ke liye.\n"
         "• <b>TXT Brief:</b> <code>cybercrime.gov.in</code> ya official complaint mein attach karne ke liye.</blockquote>"
     )
+
+def fast_intake_text(state: dict) -> str:
+    cat_label = ui.CATEGORIES.get(state.get("category", "drugs"), "Illegal Drugs")
+    lines = [
+        "<b>ꜰᴀꜱᴛ ʀᴇᴘᴏʀᴛ ɪɴᴛᴀᴋᴇ</b>\n<blockquote>"
+        f"<b>Group:</b> {ui.esc(state['group_link'])}\n"
+        f"<b>Message:</b> {ui.esc(state['msg_link'])}\n"
+        f"<b>Category:</b> {ui.esc(cat_label)}"
+    ]
+    if state.get("evidence_file_id"):
+        lines.append("\n<b>Screenshot:</b> Attached")
+    lines.append("</blockquote>\n\nAb <b>report reason</b> likh kar bhejiye (ya photo caption mein reason bhejiye). Category badalni ho to niche tap kijiye.")
+    if state.get("dup_note"):
+        lines.append(f"\n\n<i>{ui.esc(state['dup_note'])}</i>")
+    return "\n".join(lines)
 
 def admins_panel_text() -> str:
     admins = db.list_admins()
@@ -132,13 +147,48 @@ def send_report_to_log(report: dict) -> None:
     except Exception as exc:
         logging.error("Log channel send error: %s", exc)
 
+def finalize_save(chat_id: int, uid: int, username: str, state: dict, send_copy: bool = True, edit_call=None) -> dict:
+    assignee = db.pick_next_admin()
+    a_id = assignee["user_id"] if assignee else None
+    a_lbl = ui.admin_label(assignee) if assignee else ""
+    saved = db.save_report(
+        uid, username or "", state["category"],
+        state["group_link"], state["msg_link"], state["reason"],
+        state.get("evidence_file_id", ""), a_id, a_lbl,
+    )
+    send_report_to_log(saved)
+    if assignee:
+        dm_ok = notify_assigned_admin(a_id, saved)
+        dm_note = " (DM sent)" if dm_ok else " (DM failed — admin /start karein)"
+        assign_info = f"{ui.esc(a_lbl)} (<code>{a_id}</code>){dm_note}"
+    else:
+        assign_info = "Unassigned (No Duty ON admin)"
+    done_text = (
+        f"<b>Report Save Ho Gayi!</b>\n<blockquote>"
+        f"<b>Ticket ID:</b> <code>#RPT-{saved['report_id']}</code>\n"
+        f"<b>Category:</b> {ui.esc(ui.CATEGORIES.get(saved['category'], saved['category']))}\n"
+        f"<b>Assigned:</b> {assign_info}\n"
+        f"<b>Check:</b> <code>/status {saved['report_id']}</code></blockquote>"
+    )
+    kb = ui.after_save_kb(saved["report_id"])
+    if edit_call is not None:
+        safe_edit(edit_call, done_text, kb)
+    else:
+        bot.send_message(chat_id, done_text, reply_markup=kb, disable_web_page_preview=True)
+    if send_copy:
+        bot.send_message(
+            chat_id, ui.format_copy_complaint(saved),
+            reply_markup=ui.copy_complaint_kb(saved), disable_web_page_preview=True,
+        )
+    return saved
+
 def show_reports_list(call, flt: str = "all") -> None:
     if flt == "assigned":
         items = db.list_reports(assigned_to=call.from_user.id, limit=12)
     else:
         items = db.list_reports(status=None if flt == "all" else flt, limit=12)
     title = f"<b>ꜱᴀᴠᴇᴅ ʀᴇᴘᴏʀᴛꜱ ({flt.upper()})</b>\n<blockquote>"
-    body = "Is filter mein koi report nahi hai.</blockquote>" if not items else f"Total shown: {len(items)}. Details, Verify, Reject, Reassign ya Delete ke liye tap kijiye.</blockquote>"
+    body = "Is filter mein koi report nahi hai.</blockquote>" if not items else f"Total shown: {len(items)}. Details, Copy Complaint, Verify, Reject, Reassign ya Delete ke liye tap kijiye.</blockquote>"
     safe_edit(call, title + body, ui.reports_list_kb(items, flt, is_owner(call.from_user.id)))
 
 def render_search_results(chat_id: int, query: str) -> None:
@@ -384,11 +434,52 @@ def handle_callback(call):
         elif data == "menu:tips":
             tips = (
                 "<b>ᴏꜰꜰɪᴄɪᴀʟ ʀᴇᴘᴏʀᴛɪɴɢ ꜱᴛᴇᴘꜱ</b>\n<blockquote>"
-                "1. Telegram app mein message par tap karke <b>Report</b> chuniye.\n"
-                "2. Evidence links aur screenshots yahan save karke sorted rakhiye.\n"
-                "3. Export Brief se TXT/CSV banakar <b>cybercrime.gov.in</b> par attach kijiye ya <b>112</b> call kijiye.</blockquote>"
+                "1. Bot ko seedha group link bhej kar ticket + copy-ready complaint banaiye.\n"
+                "2. Telegram app mein <b>Open Group → Report</b> dabakar wahi text paste kijiye.\n"
+                "3. Serious case mein <b>Export Brief → TXT</b> banakar <b>cybercrime.gov.in</b> par attach kijiye ya <b>112</b> call kijiye.</blockquote>"
             )
             safe_edit(call, tips, ui.main_menu_kb(is_owner(uid)))
+        elif data.startswith("fcat:"):
+            cat = data.split(":", 1)[1]
+            if cat in ui.CATEGORIES:
+                with state_lock:
+                    st = user_states.get(uid)
+                    if not st or st.get("step") != "fast_reason":
+                        ack("Active draft nahi mila.", True)
+                        return
+                    st["category"] = cat
+                    snap = dict(st)
+                has_tpl = bool(db.list_templates(limit=1))
+                safe_edit(call, fast_intake_text(snap), ui.fast_intake_kb(cat, has_tpl))
+                ack(f"Category: {ui.CATEGORIES[cat]}")
+        elif data == "ftpl:open":
+            st = get_state(uid)
+            if not st or st.get("step") != "fast_reason":
+                ack("Active draft nahi mila.", True)
+                return
+            tpls = db.list_templates(limit=16)
+            if not tpls:
+                ack("Abhi koi saved template nahi hai.", True)
+                return
+            safe_edit(call, "<b>Template chuniye:</b>\nTap karte hi reason apply hokar ticket save + copy text ban jayega.", ui.fast_templates_kb(tpls))
+        elif data == "ftpl:back":
+            st = get_state(uid)
+            if st and st.get("step") == "fast_reason":
+                safe_edit(call, fast_intake_text(st), ui.fast_intake_kb(st.get("category", "drugs"), bool(db.list_templates(limit=1))))
+        elif data.startswith("ftpl:apply:"):
+            parts = data.split(":")
+            tpl = db.get_template(int(parts[2])) if len(parts) == 3 and parts[2].isdigit() else None
+            if not tpl:
+                ack("Template nahi mila.", True)
+                return
+            with state_lock:
+                st = user_states.get(uid)
+                if not st or st.get("step") != "fast_reason":
+                    return
+                st = user_states.pop(uid)
+            st["category"] = tpl["category"]
+            st["reason"] = tpl["reason"]
+            finalize_save(call.message.chat.id, uid, call.from_user.username or "", st, send_copy=True, edit_call=call)
         elif data.startswith("exp:"):
             parts = data.split(":")
             if len(parts) == 3 and parts[1] in ("copy", "csv", "txt") and parts[2] in ("all", "verified", "pending"):
@@ -439,6 +530,14 @@ def handle_callback(call):
                 bot.send_photo(call.message.chat.id, report["evidence_file_id"], caption=card, reply_markup=kb)
             else:
                 safe_edit(call, card, kb)
+        elif data.startswith("rep:copy:"):
+            parts = data.split(":")
+            report = db.get_report(int(parts[2])) if len(parts) == 3 and parts[2].isdigit() else None
+            if not report:
+                ack("Report nahi mila.", True)
+                return
+            ack("Copy text niche bhej diya!")
+            bot.send_message(call.message.chat.id, ui.format_copy_complaint(report), reply_markup=ui.copy_complaint_kb(report), disable_web_page_preview=True)
         elif data.startswith("rep:verify:") or data.startswith("rep:reject:"):
             parts = data.split(":")
             if len(parts) == 3 and parts[2].isdigit():
@@ -555,29 +654,7 @@ def handle_callback(call):
                 if not state or state.get("step") != "confirm":
                     return
                 state = user_states.pop(uid)
-            assignee = db.pick_next_admin()
-            a_id = assignee["user_id"] if assignee else None
-            a_lbl = ui.admin_label(assignee) if assignee else ""
-            saved = db.save_report(
-                uid, call.from_user.username or "", state["category"],
-                state["group_link"], state["msg_link"], state["reason"],
-                state.get("evidence_file_id", ""), a_id, a_lbl,
-            )
-            send_report_to_log(saved)
-            if assignee:
-                dm_ok = notify_assigned_admin(a_id, saved)
-                dm_note = " (DM sent)" if dm_ok else " (DM failed — admin /start karein)"
-                assign_info = f"{ui.esc(a_lbl)} (<code>{a_id}</code>){dm_note}"
-            else:
-                assign_info = "Unassigned (No Duty ON admin)"
-            safe_edit(
-                call,
-                f"<b>Report Save Ho Gayi!</b>\n<blockquote>"
-                f"<b>Ticket ID:</b> <code>#RPT-{saved['report_id']}</code>\n"
-                f"<b>Assigned:</b> {assign_info}\n"
-                f"<b>Check:</b> <code>/status {saved['report_id']}</code></blockquote>",
-                ui.after_save_kb(saved["report_id"]),
-            )
+            finalize_save(call.message.chat.id, uid, call.from_user.username or "", state, send_copy=True, edit_call=call)
     finally:
         ack()
 
@@ -591,7 +668,7 @@ def send_confirm_preview(chat_id: int, state: dict, dup_note: str = "") -> None:
         "<b>Assign:</b> Auto (next Duty ON admin)</blockquote>"
     )
     if dup_note:
-        preview += f"\n\n<i>{dup_note}</i>"
+        preview += f"\n\n<i>{ui.esc(dup_note)}</i>"
     bot.send_message(chat_id, preview, reply_markup=ui.confirm_kb(), disable_web_page_preview=True)
 
 @bot.message_handler(
@@ -607,9 +684,39 @@ def handle_steps(message):
     uid, state = message.from_user.id, get_state(message.from_user.id)
     if not state:
         return
-    step, text = state.get("step"), (message.text or "").strip()
+    step = state.get("step")
+    text = (message.text or "").strip()
 
-    if step == "search_query":
+    if step == "fast_reason":
+        if message.photo:
+            cap = (message.caption or "").strip()
+            if len(cap) < 5:
+                with state_lock:
+                    cur = user_states.get(uid)
+                    if cur and cur.get("step") == "fast_reason":
+                        cur["evidence_file_id"] = message.photo[-1].file_id
+                        snap = dict(cur)
+                    else:
+                        return
+                bot.send_message(message.chat.id, "Screenshot attach ho gaya! Ab kam se kam 5 characters ka reason likh kar bhejiye.", reply_markup=ui.fast_intake_kb(snap.get("category", "drugs"), bool(db.list_templates(limit=1))))
+                return
+            reason_val = cap[:400]
+            ev_id = message.photo[-1].file_id
+        else:
+            if len(text) < 5:
+                bot.send_message(message.chat.id, "Kam se kam 5 characters ka report reason likhiye.", reply_markup=ui.cancel_kb())
+                return
+            reason_val = text[:400]
+            ev_id = state.get("evidence_file_id", "")
+        with state_lock:
+            cur = user_states.get(uid)
+            if not cur or cur.get("step") != "fast_reason":
+                return
+            saved_state = user_states.pop(uid)
+        saved_state["reason"] = reason_val
+        saved_state["evidence_file_id"] = ev_id
+        finalize_save(message.chat.id, uid, message.from_user.username or "", saved_state, send_copy=True)
+    elif step == "search_query":
         if not text:
             bot.send_message(message.chat.id, "Keyword, <code>@username</code>, link ya Ticket ID text mein bhejiye.", reply_markup=ui.cancel_kb())
             return
@@ -688,6 +795,45 @@ def handle_steps(message):
         state.update({"reason": text[:400], "step": "confirm"})
         set_state(uid, state)
         send_confirm_preview(message.chat.id, state)
+
+@bot.message_handler(
+    content_types=["text", "photo"],
+    func=lambda m: (
+        m.chat.type == "private"
+        and m.from_user is not None
+        and not (m.text or "").startswith("/")
+        and ui.split_tg_link((m.text or m.caption or "").strip())[0] is not None
+        and has_access(m.from_user.id)
+        and get_state(m.from_user.id) is None
+    ),
+)
+def handle_direct_link(message):
+    uid = message.from_user.id
+    raw = (message.text or message.caption or "").strip()
+    gl, ml = ui.split_tg_link(raw)
+    if not gl:
+        return
+    ev_id = message.photo[-1].file_id if message.photo else ""
+    dup, mtype = db.find_duplicate(gl, "" if ml == "N/A" else ml)
+    dup_note = ""
+    if dup:
+        kind = "exact message link" if mtype == "message" else "group link"
+        dup_note = f"Note: Ye {kind} pehle se #RPT-{dup['report_id']} ({dup['status']}) mein saved hai."
+    state = {
+        "step": "fast_reason",
+        "category": "drugs",
+        "group_link": gl,
+        "msg_link": ml,
+        "evidence_file_id": ev_id,
+        "dup_note": dup_note,
+    }
+    set_state(uid, state)
+    has_tpl = bool(db.list_templates(limit=1))
+    bot.send_message(
+        message.chat.id, fast_intake_text(state),
+        reply_markup=ui.fast_intake_kb("drugs", has_tpl),
+        disable_web_page_preview=True,
+    )
 
 if __name__ == "__main__":
     logging.info("Bot start ho raha hai...")
