@@ -1,0 +1,39 @@
+{
+  "name": "Report Intake & Review Bot",
+  "description": "Single-bot Telegram report intake, ticket tracking, MongoDB storage, and log-channel review bot.",
+  "repository": "https://github.com/Simple-Boy-1k/report-queue-bot",
+  "keywords": ["telegram", "bot", "report", "moderation", "mongodb", "python"],
+  "env": {
+    "BOT_TOKEN": {
+      "description": "BotFather se mila Telegram Bot Token",
+      "required": true
+    },
+    "OWNER_ID": {
+      "description": "Bot owner ka numeric Telegram User ID",
+      "required": true
+    },
+    "LOG_CHANNEL_ID": {
+      "description": "Private log channel ka numeric ID (-100 se shuru). Bot ko admin banayein.",
+      "required": false
+    },
+    "MONGO_URI": {
+      "description": "MongoDB Atlas connection string (data permanent rakhne ke liye)",
+      "required": true
+    },
+    "DB_NAME": {
+      "description": "MongoDB database naam",
+      "value": "report_queue_bot",
+      "required": false
+    }
+  },
+  "formation": {
+    "worker": {
+      "quantity": 1
+    }
+  },
+  "buildpacks": [
+    {
+      "url": "heroku/python"
+    }
+  ]
+}
